@@ -1,0 +1,59 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build
+        run: |
+          set -o pipefail
+          gradle :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/release/app-release.apk CleanScan.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CleanScan-apk
+          path: CleanScan.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: CleanScan 1.0.${{ github.run_number }}
+          body: Ad-free document scanner. Install CleanScan.apk on Android 10 or newer.
+          files: CleanScan.apk
+          make_latest: true
+
+      # Leaves the build result and log tail on the ci-status branch so it can be
+      # read with plain git (no API token needed).
+      - name: Report build status
+        if: always()
+        run: |
+          mkdir -p /tmp/status && cd /tmp/status
+          git init -q -b ci-status
+          if [ -f "$GITHUB_WORKSPACE/build.log" ]; then tail -c 80000 "$GITHUB_WORKSPACE/build.log" > build.log; else echo "no build log" > build.log; fi
+          echo "run=${{ github.run_number }} sha=${{ github.sha }} status=${{ job.status }}" > status.txt
+          git add -A
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com -c commit.gpgsign=false commit -qm "run ${{ github.run_number }}: ${{ job.status }}"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" ci-status

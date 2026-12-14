@@ -1,0 +1,57 @@
+plugins {
+    id 'com.android.application'
+}
+
+def runNumber = Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER') ?: '1')
+
+android {
+    namespace 'com.gerf.cleanscan'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.gerf.cleanscan'
+        minSdk 29
+        targetSdk 34
+        versionCode runNumber
+        versionName "1.0.${runNumber}"
+        ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+    }
+
+    // Fixed key kept in the repo so every build installs over the last one,
+    // and so its SHA-1 stays the same for the Google sign-in (OAuth) client.
+    signingConfigs {
+        app {
+            storeFile file('cleanscan.keystore')
+            storePassword 'android'
+            keyAlias 'cleanscan'
+            keyPassword 'android'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.app
+        }
+        debug {
+            signingConfig signingConfigs.app
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+    }
+}
+
+dependencies {
+    // Google account authorization for Drive sync (no ads SDKs, no analytics)
+    implementation 'com.google.android.gms:play-services-auth:21.2.0'
+    // On-device text recognition (model bundled in the APK, works offline)
+    implementation 'com.google.mlkit:text-recognition:16.0.1'
+}
