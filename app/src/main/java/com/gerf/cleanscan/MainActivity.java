@@ -14,7 +14,12 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.Rect;
+import android.graphics.pdf.PdfRenderer;
+import android.database.Cursor;
+import android.os.ParcelFileDescriptor;
+import android.provider.OpenableColumns;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -88,6 +93,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PERM_WEB = 13;
     private static final int REQ_PERM_CAPTURE = 14;
     private static final int REQ_AUTH = 15;
+    private static final int REQ_PDF = 16;
 
     private WebView web;
     private ValueCallback<Uri[]> fileCallback;
@@ -96,7 +102,8 @@ public class MainActivity extends Activity {
     private PermissionRequest pendingWebPermission;
     private String pendingAuthCb;
     private volatile boolean pageReady;
-    private final ArrayList<String> incoming = new ArrayList<>();
+    // imported files waiting for the page: groups of {kind: images|pdf, name, src, files[]}
+    private final ArrayList<JSONObject> incoming = new ArrayList<>();
     private final Map<String, OutputStream> writers = new HashMap<>();
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private TextRecognizer recognizer;
@@ -326,28 +333,137 @@ public class MainActivity extends Activity {
         } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
             ArrayList<Uri> l = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
             if (l != null) uris.addAll(l);
+        } else if (Intent.ACTION_VIEW.equals(action) && intent.getData() != null) {
+            uris.add(intent.getData());
+        }
+        if (uris.isEmpty() && intent.getClipData() != null && (Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action))) {
+            ClipData cd = intent.getClipData();
+            for (int i = 0; i < cd.getItemCount(); i++) if (cd.getItemAt(i).getUri() != null) uris.add(cd.getItemAt(i).getUri());
         }
         if (uris.isEmpty()) return;
         intent.setAction(Intent.ACTION_MAIN); // don't import twice on rotation
+        importUris(uris, intent.getType(), "share");
+    }
+
+    /** Copy images / render PDF pages into cache/in, then tell the page to pick them up. */
+    private void importUris(final List<Uri> uris, final String typeHint, final String src) {
         io.execute(() -> {
             File dir = FilesProvider.dir(this, "in");
-            ArrayList<String> names = new ArrayList<>();
+            JSONObject images = null;
+            int failed = 0;
             for (Uri u : uris) {
-                String n = "in_" + System.nanoTime() + ".img";
-                try (InputStream in = getContentResolver().openInputStream(u);
-                     OutputStream out = new FileOutputStream(new File(dir, n))) {
-                    if (in == null) continue;
-                    copy(in, out);
-                    names.add(n);
+                String name = displayName(u);
+                String type = null;
+                try { type = getContentResolver().getType(u); } catch (Exception ignored) { }
+                if (type == null) type = typeHint;
+                boolean pdf = "application/pdf".equals(type) || (name != null && name.toLowerCase().endsWith(".pdf"));
+                try {
+                    if (pdf) {
+                        JSONObject g = renderPdf(u, name == null ? "Imported PDF" : name, dir, src);
+                        if (g == null) {
+                            failed++;
+                        } else {
+                            synchronized (incoming) {
+                                incoming.add(g);
+                            }
+                        }
+                    } else {
+                        String n = "in_" + System.nanoTime() + ".img";
+                        try (InputStream in = getContentResolver().openInputStream(u);
+                             OutputStream out = new FileOutputStream(new File(dir, n))) {
+                            if (in == null) { failed++; continue; }
+                            copy(in, out);
+                        }
+                        if (images == null) {
+                            images = new JSONObject();
+                            images.put("kind", "images");
+                            images.put("src", src);
+                            images.put("files", new JSONArray());
+                        }
+                        images.getJSONArray("files").put(n);
+                    }
                 } catch (Exception e) {
-                    Log.w(TAG, "incoming copy failed", e);
+                    Log.w(TAG, "import failed", e);
+                    failed++;
                 }
             }
-            synchronized (incoming) {
-                incoming.addAll(names);
+            if (images != null) {
+                synchronized (incoming) {
+                    incoming.add(images);
+                }
+            }
+            if (failed > 0) {
+                final int f = failed;
+                runOnUiThread(() -> Toast.makeText(this, f == 1 ? "1 file could not be imported" : f + " files could not be imported", Toast.LENGTH_LONG).show());
             }
             if (pageReady) js("window.CSApp&&CSApp.onIncoming()");
         });
+    }
+
+    private JSONObject renderPdf(Uri uri, String name, File dir, String src) throws Exception {
+        // PdfRenderer needs a seekable file, so copy the PDF first
+        File tmp = new File(dir, "src_" + System.nanoTime() + ".pdf");
+        try (InputStream in = getContentResolver().openInputStream(uri); OutputStream out = new FileOutputStream(tmp)) {
+            if (in == null) return null;
+            copy(in, out);
+        }
+        ParcelFileDescriptor pfd = null;
+        PdfRenderer r = null;
+        JSONArray files = new JSONArray();
+        try {
+            pfd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY);
+            r = new PdfRenderer(pfd); // throws for password-protected PDFs
+            int n = r.getPageCount();
+            for (int i = 0; i < n; i++) {
+                status("Importing " + name + " — page " + (i + 1) + " of " + n);
+                PdfRenderer.Page pg = r.openPage(i);
+                try {
+                    // ~200 dpi, at most 2600 px on the long side
+                    float k = 200f / 72f;
+                    int w = Math.round(pg.getWidth() * k), h = Math.round(pg.getHeight() * k);
+                    float fit = Math.min(1f, 2600f / Math.max(w, h));
+                    w = Math.max(1, Math.round(w * fit));
+                    h = Math.max(1, Math.round(h * fit));
+                    Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                    bmp.eraseColor(Color.WHITE);
+                    Matrix m = new Matrix();
+                    m.setScale((float) w / pg.getWidth(), (float) h / pg.getHeight());
+                    pg.render(bmp, null, m, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                    String fn = "pdf_" + System.nanoTime() + "_" + i + ".jpg";
+                    try (OutputStream out = new FileOutputStream(new File(dir, fn))) {
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 90, out);
+                    }
+                    bmp.recycle();
+                    files.put(fn);
+                } finally {
+                    pg.close();
+                }
+            }
+        } finally {
+            if (r != null) r.close();
+            if (pfd != null) pfd.close();
+            tmp.delete();
+        }
+        if (files.length() == 0) return null;
+        JSONObject g = new JSONObject();
+        g.put("kind", "pdf");
+        g.put("name", name);
+        g.put("src", src);
+        g.put("files", files);
+        return g;
+    }
+
+    private String displayName(Uri u) {
+        try (Cursor c = getContentResolver().query(u, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst() && !c.isNull(0)) return c.getString(0);
+        } catch (Exception ignored) {
+        }
+        String last = u.getLastPathSegment();
+        return last == null ? null : new File(last).getName();
+    }
+
+    private void status(String text) {
+        if (pageReady) js("window.CSApp&&CSApp.onImportStatus(" + JSONObject.quote(text) + ")");
     }
 
     // ------------------------------------------------------------------ results
@@ -370,6 +486,17 @@ public class MainActivity extends Activity {
         } else if (requestCode == REQ_CAPTURE) {
             boolean ok = resultCode == RESULT_OK && captureFile != null && captureFile.length() > 0;
             deliverFiles(ok ? new Uri[]{captureUri} : null);
+        } else if (requestCode == REQ_PDF) {
+            ArrayList<Uri> list = new ArrayList<>();
+            if (resultCode == RESULT_OK && data != null) {
+                ClipData cd = data.getClipData();
+                if (cd != null) for (int i = 0; i < cd.getItemCount(); i++) list.add(cd.getItemAt(i).getUri());
+                else if (data.getData() != null) list.add(data.getData());
+            }
+            if (!list.isEmpty()) {
+                status("Importing PDF…");
+                importUris(list, "application/pdf", "picker");
+            }
         } else if (requestCode == REQ_AUTH) {
             String cb = pendingAuthCb;
             pendingAuthCb = null;
@@ -637,10 +764,38 @@ public class MainActivity extends Activity {
         public String takeIncoming() {
             JSONArray a = new JSONArray();
             synchronized (incoming) {
-                for (String n : incoming) a.put(n);
+                for (JSONObject g : incoming) a.put(g);
                 incoming.clear();
             }
             return a.toString();
+        }
+
+        @JavascriptInterface
+        public void pickPdfs() {
+            runOnUiThread(() -> {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("application/pdf");
+                i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                try {
+                    startActivityForResult(i, REQ_PDF);
+                } catch (ActivityNotFoundException e) {
+                    Toast.makeText(MainActivity.this, "No file picker found", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void removeIncoming(String namesJson) {
+            io.execute(() -> {
+                try {
+                    JSONArray a = new JSONArray(namesJson);
+                    File dir = FilesProvider.dir(MainActivity.this, "in");
+                    for (int i = 0; i < a.length(); i++) new File(dir, new File(a.getString(i)).getName()).delete();
+                } catch (JSONException e) {
+                    Log.w(TAG, "removeIncoming", e);
+                }
+            });
         }
 
         @JavascriptInterface

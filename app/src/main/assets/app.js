@@ -47,6 +47,8 @@
       ready: () => A && A.ready(),
       takeIncoming: () => { try { return A ? JSON.parse(A.takeIncoming()) : []; } catch (e) { return []; } },
       clearIncoming: () => A && A.clearIncoming(),
+      removeIncoming: names => A && A.removeIncoming && A.removeIncoming(JSON.stringify(names)),
+      pickPdfs: () => A && A.pickPdfs && A.pickPdfs(),
       exit: () => A && A.exitApp()
     };
   })();
@@ -386,8 +388,13 @@
     const doc = await docFor(docId);
     const pg = doc && !doc.deleted && doc.pages.find(p => p.id === pageId);
     if (!pg || !pg.pending) return;
-    const orig = await CSDB.getBlob(pg.id + ':o');
-    if (!orig) return;
+    let orig = await CSDB.getBlob(pg.id + ':o');
+    if (!orig) {
+      // pages imported from a PDF keep the PDF page as their only image; make it the original on first edit
+      orig = await CSDB.getBlob(pg.id + ':p');
+      if (!orig) return;
+      await CSDB.putBlob(pg.id + ':o', orig);
+    }
     const v = pg.v;
     const r = await Proc.call('bg', { op: 'render', src: orig, ow: pg.ow, oh: pg.oh, quad: pg.quad, rot: pg.rot || 0, filter: pg.filter, bright: pg.bright || 0, contrast: pg.contrast || 0, maxOut: q().out, quality: q().jpeg, thumbW: 360 });
     // apply to the latest copy of the document; skip if the page was edited again meanwhile
@@ -1280,7 +1287,7 @@
   function openViewer(idx) { Viewer.show(idx); go('page'); }
 
   async function pageItem(page) {
-    const orig = await CSDB.getBlob(page.id + ':o');
+    const orig = (await CSDB.getBlob(page.id + ':o')) || (await CSDB.getBlob(page.id + ':p'));
     if (!orig) throw new Error('The original photo for this page is not on this device yet.');
     const bmp = await decode(orig);
     return { bmp, ow: bmp.width, oh: bmp.height, quad: page.quad.map(p => p.slice()), rot: page.rot || 0, filter: page.filter, bright: page.bright || 0, contrast: page.contrast || 0, origBlob: orig };
@@ -1636,7 +1643,7 @@
   function bind() {
     // home
     $('#homeScan').onclick = () => startCapture(null, 'home');
-    $('#homeImport').onclick = () => pickImages(null, 'home');
+    $('#homeImport').onclick = () => importSheet(null);
     $('#settingsBtn').onclick = () => go('settings');
     $('#syncBtn').onclick = async () => {
       if (!account) { go('settings'); return; }
@@ -1788,7 +1795,7 @@
     $('#docTitle').onclick = async () => { if (await renameDoc(curDoc)) renderDoc(); };
     $('#docMore').onclick = () => docMoreSheet(curDoc);
     $('#docAdd').onclick = () => startCapture(curDoc.id, 'doc');
-    $('#docImport').onclick = () => pickImages(curDoc.id, 'doc');
+    $('#docImport').onclick = () => importSheet(curDoc.id);
     $('#docText').onclick = () => showText(curDoc, curDoc.pages);
     $('#docShare').onclick = () => shareSheet(curDoc, null);
     $('#docExport').onclick = () => pdfSheet(curDoc);
@@ -1819,22 +1826,88 @@
     if (window.matchMedia) matchMedia('(prefers-color-scheme: dark)').addEventListener('change', themeBars);
   }
 
-  // shared images from other apps ("Share › CleanScan")
-  async function onIncoming() {
-    const names = Native.takeIncoming();
-    if (!names.length) return;
-    const files = [];
-    for (const n of names) {
-      try {
-        const r = await fetch('/_in/' + encodeURIComponent(n));
-        if (r.ok) files.push(new File([await r.blob()], n));
-      } catch (e) { /* skip */ }
+  // ---------------------------------------------------------------- import (photos, PDFs)
+  let pdfTarget = null, importBusy = false;
+  function importSheet(target) {
+    if (!Native.has) { pickImages(target, target ? 'doc' : 'home'); return; }
+    sheet(`<h2>Import</h2>
+      <button class="opt" data-a="img">${icon('image')}<div>Photos<small>From your gallery — borders are found automatically</small></div></button>
+      <button class="opt" data-a="pdf">${icon('pdf')}<div>PDF files<small>${target ? 'Pages are added to this document' : 'Each PDF becomes a document'}</small></div></button>
+      <p>From CamScanner: open a document, tap Share › PDF and choose CleanScan.</p>`,
+    (el, api) => {
+      el.querySelector('[data-a=img]').onclick = () => { api.close(); pickImages(target, target ? 'doc' : 'home'); };
+      el.querySelector('[data-a=pdf]').onclick = () => { api.close(); pdfTarget = target; Native.pickPdfs(); };
+    });
+  }
+  function importStatus(text) {
+    if (!importBusy) { importBusy = true; busy(text); } else busyUpdate(text);
+  }
+  function importDone() { if (importBusy) { importBusy = false; busyEnd(); } }
+
+  /** PDF pages are already scans: keep them as they are (whole page, no filter). */
+  async function importPdfPages(name, files, target) {
+    let doc = target ? await docFor(target) : null;
+    if (!doc || doc.deleted) {
+      const nm = String(name || '').replace(/\.pdf$/i, '').trim() || 'Imported PDF';
+      doc = { id: uid(), name: nm, created: Date.now(), modified: Date.now(), pages: [] };
     }
-    Native.clearIncoming();
+    for (let i = 0; i < files.length; i++) {
+      importStatus(`Adding ${doc.name} — page ${i + 1} of ${files.length}`);
+      const blob = files[i];
+      let bmp;
+      try { bmp = await decode(blob); } catch (e) { continue; }
+      const w = bmp.width, h = bmp.height;
+      const thumb = await thumbOf(bmp, 360);
+      bmp.close && bmp.close();
+      const page = { id: uid(), v: 1, quad: [[0, 0], [w, 0], [w, h], [0, h]], ow: w, oh: h, rot: 0, filter: 'original', bright: 0, contrast: 0, pw: w, ph: h, ocr: null };
+      await CSDB.putBlob(page.id + ':p', blob);
+      await CSDB.putBlob(page.id + ':t', thumb);
+      doc.pages.push(page);
+    }
+    if (!doc.pages.length) return null;
+    await touchDoc(doc);
+    return doc;
+  }
+
+  // files handed over by Android: "Share › CleanScan", "Open with", or the PDF picker
+  async function onIncoming() {
+    let groups = Native.takeIncoming();
+    if (!groups.length) { importDone(); return; }
+    if (typeof groups[0] === 'string') groups = [{ kind: 'images', src: 'share', files: groups }];
     if (screen === 'camera') Cam.stop();
-    flow.target = null;
-    flow.returnTo = 'home';
-    await importFiles(files);
+    const images = [], names = [];
+    let lastDoc = null, nDocs = 0, nPages = 0;
+    try {
+      for (const g of groups) {
+        const files = [];
+        for (const n of g.files) {
+          names.push(n);
+          try {
+            const r = await fetch('/_in/' + encodeURIComponent(n));
+            if (r.ok) files.push(new File([await r.blob()], n, { type: g.kind === 'pdf' ? 'image/jpeg' : '' }));
+          } catch (e) { /* skip */ }
+        }
+        if (g.kind === 'pdf') {
+          const d = await importPdfPages(g.name, files, g.src === 'picker' ? pdfTarget : null);
+          if (d) { lastDoc = d; nDocs++; nPages += files.length; }
+        } else images.push(...files);
+      }
+    } catch (e) {
+      console.error(e);
+      toast('Import failed: ' + (e.message || e), 4000);
+    } finally {
+      Native.removeIncoming(names);
+      importDone();
+    }
+    if (images.length) {
+      flow.target = null;
+      flow.returnTo = 'home';
+      await importFiles(images);
+    } else if (lastDoc) {
+      toast(nDocs > 1 ? `Imported ${nDocs} PDFs (${nPages} pages)` : `Imported ${nPages} page${nPages === 1 ? '' : 's'}`);
+      if (nDocs > 1 && !pdfTarget) { go('home'); renderHome(); } else openDoc(lastDoc.id);
+    }
+    pdfTarget = null;
   }
 
   let pausedAt = 0;
@@ -1846,6 +1919,7 @@
       if (account && S.autoSync && Date.now() - pausedAt > 60e3) scheduleSync(500);
     },
     onIncoming: () => onIncoming(),
+    onImportStatus: t => importStatus(t),
     // used by tests
     _state: () => ({ screen, flow, S, account, sync: CSDrive.Sync.status })
   };
