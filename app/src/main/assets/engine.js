@@ -528,42 +528,59 @@
     const { w, h, d } = dims(src);
     const H = E.homography([[0, 0], [outW, 0], [outW, outH], [0, outH]], quad);
     const out = new Uint8ClampedArray(outW * outH * 4);
-    const wm = w - 1, hm = h - 1;
+    const wm = w - 1, hm = h - 1, w4 = w * 4;
     for (let v = 0; v < outH; v++) {
       const vy = v + 0.5;
       let X = H[0] * 0.5 + H[1] * vy + H[2], Y = H[3] * 0.5 + H[4] * vy + H[5], Z = H[6] * 0.5 + H[7] * vy + H[8];
       let o = v * outW * 4;
       for (let u = 0; u < outW; u++, o += 4) {
-        const x = X / Z - 0.5, y = Y / Z - 0.5;
+        const iz = 1 / Z;
+        const x = X * iz - 0.5, y = Y * iz - 0.5;
         X += H[0]; Y += H[3]; Z += H[6];
-        let x0 = Math.floor(x), y0 = Math.floor(y);
+        let x0 = x | 0, y0 = y | 0;
+        if (x < 0) x0 = -1;
+        if (y < 0) y0 = -1;
         let fx = x - x0, fy = y - y0;
         if (x0 < 0) { x0 = 0; fx = 0; } else if (x0 >= wm) { x0 = wm - 1; fx = 1; }
         if (y0 < 0) { y0 = 0; fy = 0; } else if (y0 >= hm) { y0 = hm - 1; fy = 1; }
-        const i00 = (y0 * w + x0) * 4, i10 = i00 + 4, i01 = i00 + w * 4, i11 = i01 + 4;
-        const a = (1 - fx) * (1 - fy), b = fx * (1 - fy), c = (1 - fx) * fy, e = fx * fy;
-        out[o] = d[i00] * a + d[i10] * b + d[i01] * c + d[i11] * e;
-        out[o + 1] = d[i00 + 1] * a + d[i10 + 1] * b + d[i01 + 1] * c + d[i11 + 1] * e;
-        out[o + 2] = d[i00 + 2] * a + d[i10 + 2] * b + d[i01 + 2] * c + d[i11 + 2] * e;
+        const i00 = y0 * w4 + x0 * 4, i01 = i00 + w4;
+        const gx = 1 - fx;
+        // interpolate along x on both rows, then along y
+        let t0 = d[i00] * gx + d[i00 + 4] * fx, t1 = d[i01] * gx + d[i01 + 4] * fx;
+        out[o] = t0 + (t1 - t0) * fy;
+        t0 = d[i00 + 1] * gx + d[i00 + 5] * fx; t1 = d[i01 + 1] * gx + d[i01 + 5] * fx;
+        out[o + 1] = t0 + (t1 - t0) * fy;
+        t0 = d[i00 + 2] * gx + d[i00 + 6] * fx; t1 = d[i01 + 2] * gx + d[i01 + 6] * fx;
+        out[o + 2] = t0 + (t1 - t0) * fy;
         out[o + 3] = 255;
       }
     }
     return { w: outW, h: outH, d: out };
   };
 
+  /** Shrink a quad towards its centre by fraction f (trims background slivers at the edges). */
+  E.inset = function (qd, f) {
+    const cx = (qd[0][0] + qd[1][0] + qd[2][0] + qd[3][0]) / 4, cy = (qd[0][1] + qd[1][1] + qd[2][1] + qd[3][1]) / 4;
+    return qd.map(p => [p[0] + (cx - p[0]) * f, p[1] + (cy - p[1]) * f]);
+  };
+
   // ------------------------------------------------------------ filters
-  /** Per-area paper colour (brightest typical pixels), so shadows and tints can be divided out. */
+  /** Per-area paper colour (brightest typical pixels), so shadows and tints can be divided out.
+   *  Depends only on the image, not on the filter, so it can be computed once and reused. */
   function paperBackground(img) {
     const { w, h, d } = dims(img);
     const s = Math.max(4, Math.ceil(Math.max(w, h) / 110));
     const bw = Math.ceil(w / s), bh = Math.ceil(h / s), B = bw * bh;
+    // block statistics only need a sample of each block's pixels
+    const step = Math.max(1, Math.floor(s / 6));
     const hist = new Uint32Array(B * 32), cnt = new Uint32Array(B);
-    for (let y = 0; y < h; y++) {
-      const by = ((y / s) | 0) * bw;
-      for (let x = 0; x < w; x++) {
-        const i = (y * w + x) * 4, b = by + ((x / s) | 0);
-        const l = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 11; // 0..31
-        hist[b * 32 + l]++; cnt[b]++;
+    const bx = new Int32Array(w);
+    for (let x = 0; x < w; x++) bx[x] = (x / s) | 0;
+    for (let y = 0; y < h; y += step) {
+      const by = ((y / s) | 0) * bw, row = y * w * 4;
+      for (let x = 0; x < w; x += step) {
+        const i = row + x * 4, b = by + bx[x];
+        hist[b * 32 + ((d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 11)]++; cnt[b]++;
       }
     }
     const cut = new Uint8Array(B);
@@ -572,12 +589,11 @@
       for (let k = 31; k >= 0; k--) { acc += hist[b * 32 + k]; if (acc >= target) { cut[b] = k; break; } }
     }
     const R = new Float32Array(B), G = new Float32Array(B), Bl = new Float32Array(B), n = new Float32Array(B);
-    for (let y = 0; y < h; y++) {
-      const by = ((y / s) | 0) * bw;
-      for (let x = 0; x < w; x++) {
-        const i = (y * w + x) * 4, b = by + ((x / s) | 0);
-        const l = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 11;
-        if (l >= cut[b]) { R[b] += d[i]; G[b] += d[i + 1]; Bl[b] += d[i + 2]; n[b]++; }
+    for (let y = 0; y < h; y += step) {
+      const by = ((y / s) | 0) * bw, row = y * w * 4;
+      for (let x = 0; x < w; x += step) {
+        const i = row + x * 4, b = by + bx[x];
+        if (((d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 11) >= cut[b]) { R[b] += d[i]; G[b] += d[i + 1]; Bl[b] += d[i + 2]; n[b]++; }
       }
     }
     for (let b = 0; b < B; b++) { const k = n[b] || 1; R[b] /= k; G[b] /= k; Bl[b] /= k; }
@@ -614,9 +630,10 @@
       ok.set(next);
     }
     const out = [blur(R, bw, bh, 1), blur(G, bw, bh, 1), blur(Bl, bw, bh, 1)];
-    return { s, bw, bh, ch: out };
+    return { s, bw, bh, w, h, ch: out };
   }
   E.paperBackground = paperBackground;
+  E.background = paperBackground;
 
   const FILTERS = {
     original: null,
@@ -628,62 +645,78 @@
   };
   E.FILTERS = Object.keys(FILTERS);
 
-  /** Apply a scan filter in place. opts: {bright:-0.5..0.5, contrast:0.5..2} */
-  E.filter = function (img, mode, opts) {
+  /** Brightness/contrast curve, same maths as CSS `brightness(1+b) contrast(c)`,
+   *  so the live preview (CSS) and the saved file match. */
+  E.adjustLut = function (bright, contrast) {
+    const lut = new Uint8ClampedArray(256), bf = 1 + (bright || 0), c = contrast || 1;
+    for (let k = 0; k < 256; k++) lut[k] = Math.round(((k / 255) * bf - 0.5) * c * 255 + 127.5);
+    return lut;
+  };
+
+  /** Apply a scan filter in place. opts: {bright:-0.4..0.4, contrast:0.6..1.6}.
+   *  bg: optional result of E.background(img) to reuse across filters. */
+  E.filter = function (img, mode, opts, bg) {
     opts = opts || {};
     const { w, h, d } = dims(img);
     const f = FILTERS[mode];
     const bright = opts.bright || 0, contrast = opts.contrast || 1;
     const adjust = bright !== 0 || contrast !== 1;
     if (f) {
-      const bg = paperBackground(img);
+      if (!bg || bg.w !== w || bg.h !== h) bg = paperBackground(img);
       const { s, bw, bh, ch } = bg;
       const [BR, BG, BB] = ch;
+      // levels + gamma as a lookup on (pixel / paper), range 0..1.25
       const lut = new Float32Array(1025);
       if (!f.bw) {
         for (let k = 0; k <= 1024; k++) {
           let v = (k / 1024 * 1.25 - f.bp) / (f.wp - f.bp);
           v = v < 0 ? 0 : v > 1 ? 1 : v;
-          lut[k] = Math.pow(v, f.gamma);
+          lut[k] = Math.pow(v, f.gamma) * 255;
         }
       }
-      const t = f.eco ? 0.62 : 0.74;
+      // horizontal interpolation positions, shared by every row
+      const X0 = new Int32Array(w), FX = new Float32Array(w);
+      for (let x = 0; x < w; x++) {
+        let gx = (x + 0.5) / s - 0.5; if (gx < 0) gx = 0; if (gx > bw - 1) gx = bw - 1;
+        X0[x] = gx | 0; FX[x] = gx - X0[x];
+      }
+      // per-row reciprocal of the paper colour at block resolution (+1 pad)
+      const rR = new Float32Array(bw + 1), rG = new Float32Array(bw + 1), rB = new Float32Array(bw + 1);
+      const K = 1024 / 1.25, t = f.eco ? 0.62 : 0.74, lo = t - 0.07;
+      const sat = f.sat;
       for (let y = 0; y < h; y++) {
         let gy = (y + 0.5) / s - 0.5; if (gy < 0) gy = 0; if (gy > bh - 1) gy = bh - 1;
         const y0 = gy | 0, y1 = y0 + 1 < bh ? y0 + 1 : y0, fy = gy - y0;
-        for (let x = 0; x < w; x++) {
-          let gx = (x + 0.5) / s - 0.5; if (gx < 0) gx = 0; if (gx > bw - 1) gx = bw - 1;
-          const x0 = gx | 0, x1 = x0 + 1 < bw ? x0 + 1 : x0, fx = gx - x0;
-          const a = y0 * bw + x0, b = y0 * bw + x1, c = y1 * bw + x0, e = y1 * bw + x1;
-          const wa = (1 - fx) * (1 - fy), wb = fx * (1 - fy), wc = (1 - fx) * fy, we = fx * fy;
-          const br = Math.max(24, BR[a] * wa + BR[b] * wb + BR[c] * wc + BR[e] * we);
-          const bgc = Math.max(24, BG[a] * wa + BG[b] * wb + BG[c] * wc + BG[e] * we);
-          const bb = Math.max(24, BB[a] * wa + BB[b] * wb + BB[c] * wc + BB[e] * we);
-          const i = (y * w + x) * 4;
-          let r = d[i] / br, g = d[i + 1] / bgc, bl = d[i + 2] / bb; // ~1 for paper
+        const a0 = y0 * bw, a1 = y1 * bw;
+        for (let gx = 0; gx < bw; gx++) {
+          rR[gx] = 1 / Math.max(24, BR[a0 + gx] + (BR[a1 + gx] - BR[a0 + gx]) * fy);
+          rG[gx] = 1 / Math.max(24, BG[a0 + gx] + (BG[a1 + gx] - BG[a0 + gx]) * fy);
+          rB[gx] = 1 / Math.max(24, BB[a0 + gx] + (BB[a1 + gx] - BB[a0 + gx]) * fy);
+        }
+        rR[bw] = rR[bw - 1]; rG[bw] = rG[bw - 1]; rB[bw] = rB[bw - 1];
+        let i = y * w * 4;
+        for (let x = 0; x < w; x++, i += 4) {
+          const x0 = X0[x], fx = FX[x];
+          let r = d[i] * (rR[x0] + (rR[x0 + 1] - rR[x0]) * fx);
+          let g = d[i + 1] * (rG[x0] + (rG[x0 + 1] - rG[x0]) * fx);
+          let b = d[i + 2] * (rB[x0] + (rB[x0 + 1] - rB[x0]) * fx);
           if (f.bw) {
-            const l = 0.299 * r + 0.587 * g + 0.114 * bl;
-            let v = (l - (t - 0.07)) / 0.1; v = v < 0 ? 0 : v > 1 ? 1 : v;
-            v = v * v * (3 - 2 * v);
-            d[i] = d[i + 1] = d[i + 2] = v * 255;
+            let v = (0.299 * r + 0.587 * g + 0.114 * b - lo) * 10;
+            v = v < 0 ? 0 : v > 1 ? 1 : v;
+            d[i] = d[i + 1] = d[i + 2] = v * v * (3 - 2 * v) * 255;
             continue;
           }
-          const ir = Math.min(1024, (r / 1.25 * 1024) | 0), ig = Math.min(1024, (g / 1.25 * 1024) | 0), ib = Math.min(1024, (bl / 1.25 * 1024) | 0);
-          r = lut[ir]; g = lut[ig]; bl = lut[ib];
-          if (f.gray) {
-            const l = 0.299 * r + 0.587 * g + 0.114 * bl;
-            d[i] = d[i + 1] = d[i + 2] = l * 255;
-          } else {
-            const l = 0.299 * r + 0.587 * g + 0.114 * bl;
-            r = l + (r - l) * f.sat; g = l + (g - l) * f.sat; bl = l + (bl - l) * f.sat;
-            d[i] = r * 255; d[i + 1] = g * 255; d[i + 2] = bl * 255;
-          }
+          let ir = (r * K) | 0, ig = (g * K) | 0, ib = (b * K) | 0;
+          if (ir > 1024) ir = 1024; if (ig > 1024) ig = 1024; if (ib > 1024) ib = 1024;
+          r = lut[ir]; g = lut[ig]; b = lut[ib];
+          const l = 0.299 * r + 0.587 * g + 0.114 * b;
+          if (f.gray) { d[i] = d[i + 1] = d[i + 2] = l; }
+          else { d[i] = l + (r - l) * sat; d[i + 1] = l + (g - l) * sat; d[i + 2] = l + (b - l) * sat; }
         }
       }
     }
     if (adjust) {
-      const lut = new Uint8ClampedArray(256);
-      for (let k = 0; k < 256; k++) lut[k] = ((k / 255 - 0.5) * contrast + 0.5 + bright) * 255;
+      const lut = E.adjustLut(bright, contrast);
       for (let i = 0; i < d.length; i += 4) { d[i] = lut[d[i]]; d[i + 1] = lut[d[i + 1]]; d[i + 2] = lut[d[i + 2]]; }
     }
     return img;
@@ -814,6 +847,105 @@
     for (const p of parts) { out.set(p, o); o += p.length; }
     return out;
   };
+
+  // ------------------------------------------------------------ page processing jobs
+  // Runs inside a Web Worker (so the UI never freezes); also callable directly as a fallback.
+  // Needs OffscreenCanvas + createImageBitmap (any Chrome/WebView since 2018).
+  function quadSpan(qd) {
+    let m = 0;
+    for (let i = 0; i < 4; i++) m = Math.max(m, Math.hypot(qd[(i + 1) % 4][0] - qd[i][0], qd[(i + 1) % 4][1] - qd[i][1]));
+    return m;
+  }
+  function copyImg(img) { return { w: img.w, h: img.h, d: new Uint8ClampedArray(img.d) }; }
+  function ctx2d(c) { const x = c.getContext('2d', { willReadFrequently: true }); x.imageSmoothingEnabled = true; x.imageSmoothingQuality = 'high'; return x; }
+  /** Straighten `quad` of the photo into an image of at most maxSide; decodes/downsizes the source only as much as needed. */
+  async function warpPhoto(src, ow, oh, quad, maxSide) {
+    const sz = E.outputSize(quad, ow, oh, maxSide);
+    const k = Math.min(1, Math.max(sz.w, sz.h) * 1.15 / Math.max(1, quadSpan(quad)));
+    const sw = Math.max(2, Math.round(ow * k)), sh = Math.max(2, Math.round(oh * k));
+    let bmp = src, own = false;
+    if (typeof Blob !== 'undefined' && src instanceof Blob) {
+      own = true;
+      try { bmp = await createImageBitmap(src, k < 1 ? { resizeWidth: sw, resizeHeight: sh, resizeQuality: 'high' } : {}); }
+      catch (e) { bmp = await createImageBitmap(src); }
+    }
+    const c = new OffscreenCanvas(sw, sh), x = ctx2d(c);
+    x.drawImage(bmp, 0, 0, sw, sh);
+    if (own && bmp.close) bmp.close();
+    const px = x.getImageData(0, 0, sw, sh);
+    const qk = E.inset(quad.map(p => [p[0] * k, p[1] * k]), 0.004);
+    return E.warp({ w: sw, h: sh, d: px.data }, qk, sz.w, sz.h);
+  }
+  function shrink(img, maxSide) {
+    const k = Math.min(1, maxSide / Math.max(img.w, img.h));
+    const c = new OffscreenCanvas(img.w, img.h);
+    c.getContext('2d').putImageData(new ImageData(img.d, img.w, img.h), 0, 0);
+    const w = Math.max(1, Math.round(img.w * k)), h = Math.max(1, Math.round(img.h * k));
+    const t = new OffscreenCanvas(w, h), x = ctx2d(t);
+    x.drawImage(c, 0, 0, w, h);
+    return { w, h, d: x.getImageData(0, 0, w, h).data };
+  }
+  async function encode(img, rot, quality, thumbW) {
+    let c = new OffscreenCanvas(img.w, img.h);
+    c.getContext('2d').putImageData(new ImageData(img.d, img.w, img.h), 0, 0);
+    if (rot) {
+      const r = new OffscreenCanvas(rot % 180 ? img.h : img.w, rot % 180 ? img.w : img.h), x = r.getContext('2d');
+      x.translate(r.width / 2, r.height / 2);
+      x.rotate(rot * Math.PI / 180);
+      x.drawImage(c, -img.w / 2, -img.h / 2);
+      c = r;
+    }
+    const blob = await c.convertToBlob({ type: 'image/jpeg', quality: quality || 0.86 });
+    const tk = Math.min(1, (thumbW || 360) / c.width);
+    const t = new OffscreenCanvas(Math.max(1, Math.round(c.width * tk)), Math.max(1, Math.round(c.height * tk)));
+    ctx2d(t).drawImage(c, 0, 0, t.width, t.height);
+    const thumb = await t.convertToBlob({ type: 'image/jpeg', quality: 0.8 });
+    return { blob, thumb, w: c.width, h: c.height };
+  }
+  let prepared = null; // enhance-screen state: straightened preview + its paper background
+  /** One processing request. Returns {result..., transfer:[ArrayBuffer]} */
+  E.process = async function (m) {
+    if (m.op === 'prepare') {
+      const base = await warpPhoto(m.src, m.ow, m.oh, m.quad, m.max);
+      const mini = shrink(base, m.mini || 200);
+      prepared = { key: m.key, base, bg: paperBackground(base), mini, miniBg: paperBackground(mini) };
+      return { id: m.id, w: base.w, h: base.h };
+    }
+    if (m.op === 'chips') {
+      if (!prepared || prepared.key !== m.key) throw new Error('stale');
+      const chips = m.filters.map(f => { const c = copyImg(prepared.mini); E.filter(c, f, {}, prepared.miniBg); return { f, w: c.w, h: c.h, buf: c.d.buffer }; });
+      return { id: m.id, chips, transfer: chips.map(c => c.buf) };
+    }
+    if (m.op === 'preview') {
+      if (!prepared || prepared.key !== m.key) throw new Error('stale');
+      const c = copyImg(prepared.base);
+      E.filter(c, m.filter, {}, prepared.bg);
+      return { id: m.id, key: m.key, filter: m.filter, w: c.w, h: c.h, buf: c.d.buffer, transfer: [c.d.buffer] };
+    }
+    if (m.op === 'release') { prepared = null; return { id: m.id }; }
+    if (m.op === 'render') {
+      const img = await warpPhoto(m.src, m.ow, m.oh, m.quad, m.maxOut);
+      E.filter(img, m.filter, { bright: (m.bright || 0) / 100, contrast: 1 + (m.contrast || 0) / 100 });
+      const r = await encode(img, m.rot || 0, m.quality, m.thumbW);
+      return Object.assign({ id: m.id }, r);
+    }
+    throw new Error('unknown op ' + m.op);
+  };
+
+  const inWorker = typeof importScripts === 'function' && typeof document === 'undefined' && typeof module === 'undefined';
+  if (inWorker) {
+    self.onmessage = async e => {
+      const m = e.data;
+      try {
+        const r = await E.process(m);
+        const transfer = r.transfer || [];
+        delete r.transfer;
+        self.postMessage(r, transfer);
+      } catch (err) {
+        self.postMessage({ id: m.id, error: String((err && err.message) || err) });
+      }
+    };
+  }
 
   if (typeof module !== 'undefined' && module.exports) module.exports = E;
   else root.CSEngine = E;

@@ -234,27 +234,73 @@
     for (let i = 0; i < 4; i++) m = Math.max(m, Math.hypot(qd[(i + 1) % 4][0] - qd[i][0], qd[(i + 1) % 4][1] - qd[i][1]));
     return m;
   }
-  function inset(qd, f) {
-    const cx = (qd[0][0] + qd[1][0] + qd[2][0] + qd[3][0]) / 4, cy = (qd[0][1] + qd[1][1] + qd[2][1] + qd[3][1]) / 4;
-    return qd.map(p => [p[0] + (cx - p[0]) * f, p[1] + (cy - p[1]) * f]);
-  }
+  // ================================================================ background processing
+  // Heavy image work runs in Web Workers so the screen never freezes:
+  //   'ui' worker: live filter previews on the Enhance screen
+  //   'bg' worker: full-quality page renders after you press Done
+  // If workers aren't available the same code runs on the main thread.
+  const Proc = (() => {
+    let srcP = null, seq = 0;
+    const W = {};
+    function make(kind) {
+      if (W[kind] !== undefined) return W[kind];
+      W[kind] = (async () => {
+        try {
+          if (typeof OffscreenCanvas === 'undefined' || typeof Worker === 'undefined') throw new Error('no worker support');
+          if (!srcP) srcP = fetch('engine.js').then(r => { if (!r.ok) throw new Error('engine.js ' + r.status); return r.text(); });
+          const url = URL.createObjectURL(new Blob([await srcP], { type: 'text/javascript' }));
+          const w = new Worker(url);
+          const pending = new Map();
+          w.onmessage = e => {
+            const p = pending.get(e.data.id);
+            if (!p) return;
+            pending.delete(e.data.id);
+            if (e.data.error) p.rej(new Error(e.data.error)); else p.res(e.data);
+          };
+          w.onerror = e => {
+            if (e.preventDefault) e.preventDefault();
+            const err = new Error('worker stopped');
+            for (const p of pending.values()) p.rej(err);
+            pending.clear();
+            W[kind] = undefined; // a fresh worker is made on the next call
+            w.terminate();
+          };
+          return { w, pending };
+        } catch (e) {
+          console.warn('processing on main thread:', e.message);
+          return null;
+        }
+      })();
+      return W[kind];
+    }
+    async function local(msg) {
+      const r = await E.process(msg);
+      delete r.transfer;
+      return r;
+    }
+    async function call(kind, msg, transfer) {
+      msg.id = ++seq;
+      const wk = await make(kind);
+      if (!wk) return local(msg);
+      try {
+        return await new Promise((res, rej) => { wk.pending.set(msg.id, { res, rej }); wk.w.postMessage(msg, transfer || []); });
+      } catch (e) {
+        if (e.message === 'worker stopped' && msg.op === 'render') return local(msg);
+        throw e;
+      }
+    }
+    return { call, warm: () => { make('ui'); make('bg'); } };
+  })();
 
-  /** Perspective-correct + filter one scan. item: {bmp, ow, oh, quad, rot, filter, bright, contrast} */
-  async function renderScan(item, maxOut) {
-    const sz = E.outputSize(item.quad, item.ow, item.oh, maxOut);
-    const k = Math.min(1, (Math.max(sz.w, sz.h) * 1.15) / Math.max(1, quadSpan(item.quad)));
-    const sw = Math.max(2, Math.round(item.ow * k)), sh = Math.max(2, Math.round(item.oh * k));
-    let src = imageData(item.bmp, sw, sh);
-    const quadK = inset(item.quad.map(p => [p[0] * k, p[1] * k]), 0.004);
-    await nextFrame();
-    const warped = E.warp(src, quadK, sz.w, sz.h);
-    src = null;
-    await nextFrame();
-    E.filter(warped, item.filter, { bright: (item.bright || 0) / 100, contrast: 1 + (item.contrast || 0) / 100 });
-    const c = toCanvas(warped, item.rot || 0);
-    const blob = await canvasBlob(c, 'image/jpeg', q().jpeg);
-    const thumb = await thumbOf(c, 360);
-    return { blob, thumb, w: c.width, h: c.height };
+  /** Small, fast render used as the thumbnail until the full-quality page is ready. */
+  async function quickThumb(item) {
+    try {
+      const r = await Proc.call('ui', { op: 'render', src: item.bmp || item.origBlob, ow: item.ow, oh: item.oh, quad: item.quad, rot: item.rot || 0, filter: item.filter, bright: item.bright || 0, contrast: item.contrast || 0, maxOut: 520, quality: 0.8, thumbW: 360 });
+      return r.thumb;
+    } catch (e) { console.warn('quick thumb', e); return null; }
+  }
+  function cssAdjust(it) {
+    return `brightness(${1 + (it.bright || 0) / 100}) contrast(${1 + (it.contrast || 0) / 100})`;
   }
 
   // ================================================================ documents
@@ -292,17 +338,103 @@
     const s = (name || 'Scan').replace(/[\\/:*?"<>|#&'%]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'Scan';
     return s + ext;
   }
+  /** The live copy of a document: the open one if it's this id, else from storage. */
+  async function docFor(id) {
+    if (curDoc && curDoc.id === id) return curDoc;
+    return CSDB.getDoc(id);
+  }
+
+  /** Make the page record right away (with a quick thumbnail); the full scan is rendered by Jobs. */
+  async function stagePage(item, old, thumb) {
+    const page = {
+      id: old ? old.id : uid(), v: old ? (old.v || 1) + 1 : 1,
+      quad: item.quad.map(p => [Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10]),
+      ow: item.ow, oh: item.oh, rot: item.rot || 0, filter: item.filter, bright: item.bright || 0, contrast: item.contrast || 0,
+      pw: old ? old.pw : 0, ph: old ? old.ph : 0, ocr: null, pending: true
+    };
+    if (!old || item.rotatedOriginal) await CSDB.putBlob(page.id + ':o', item.origBlob);
+    if (thumb) { await CSDB.putBlob(page.id + ':t', thumb); dropUrls(page.id); }
+    return page;
+  }
+
+  // Full-quality renders, one at a time in the background worker.
+  const Jobs = {
+    q: [], running: false, waits: new Map(),
+    add(docId, pageId) {
+      this.q = this.q.filter(j => j.pageId !== pageId);
+      this.q.push({ docId, pageId });
+      if (!this.waits.has(pageId)) { let resolve; const p = new Promise(r => { resolve = r; }); this.waits.set(pageId, { p, resolve }); }
+      this.pump();
+    },
+    has(pageId) { return this.waits.has(pageId); },
+    wait(ids) { return Promise.all(ids.map(id => this.waits.get(id)).filter(Boolean).map(w => w.p)); },
+    async pump() {
+      if (this.running) return;
+      this.running = true;
+      while (this.q.length) {
+        const { docId, pageId } = this.q.shift();
+        try { await renderPageNow(docId, pageId); } catch (e) { console.error('render failed', e); toast('A page could not be processed: ' + (e.message || e), 4000); }
+        if (!this.q.some(j => j.pageId === pageId)) {
+          const w = this.waits.get(pageId);
+          if (w) { this.waits.delete(pageId); w.resolve(); }
+        }
+      }
+      this.running = false;
+    }
+  };
+  async function renderPageNow(docId, pageId) {
+    const doc = await docFor(docId);
+    const pg = doc && !doc.deleted && doc.pages.find(p => p.id === pageId);
+    if (!pg || !pg.pending) return;
+    const orig = await CSDB.getBlob(pg.id + ':o');
+    if (!orig) return;
+    const v = pg.v;
+    const r = await Proc.call('bg', { op: 'render', src: orig, ow: pg.ow, oh: pg.oh, quad: pg.quad, rot: pg.rot || 0, filter: pg.filter, bright: pg.bright || 0, contrast: pg.contrast || 0, maxOut: q().out, quality: q().jpeg, thumbW: 360 });
+    // apply to the latest copy of the document; skip if the page was edited again meanwhile
+    const cur = await docFor(docId);
+    const p2 = cur && cur.pages.find(p => p.id === pageId);
+    if (!p2 || p2.v !== v) return;
+    await CSDB.putBlob(pageId + ':p', r.blob);
+    await CSDB.putBlob(pageId + ':t', r.thumb);
+    const fresh = await docFor(docId);
+    const p3 = fresh && fresh.pages.find(p => p.id === pageId);
+    if (!p3 || p3.v !== v) return;
+    p3.pw = r.w; p3.ph = r.h;
+    delete p3.pending;
+    await touchDoc(fresh);
+    dropUrls(pageId);
+    pageReady(docId, pageId);
+  }
+  function pageReady(docId, pageId) {
+    if (screen === 'doc' && curDoc && curDoc.id === docId) {
+      const card = document.querySelector(`#pageGrid .pg[data-id="${pageId}"]`);
+      const pg = curDoc.pages.find(p => p.id === pageId);
+      if (card && pg) {
+        card.classList.remove('pending');
+        const im = card.querySelector('img');
+        blobUrl(`${pageId}:t#${pg.v}`).then(u => { if (u) im.src = u; });
+      }
+    } else if (screen === 'home') renderHome();
+    if (screen === 'page' && curDoc && curDoc.id === docId && curDoc.pages[Viewer.idx] && curDoc.pages[Viewer.idx].id === pageId) Viewer.show(Viewer.idx);
+  }
+  /** Make sure the page's full-quality scan exists (waits for a background render if one is running). */
   async function ensureProcessed(doc, page) {
-    if (await CSDB.hasBlob(page.id + ':p')) return true;
-    const orig = await CSDB.getBlob(page.id + ':o');
-    if (!orig) return false;
-    const bmp = await decode(orig);
-    const r = await renderScan({ bmp, ow: bmp.width, oh: bmp.height, quad: page.quad, rot: page.rot, filter: page.filter, bright: page.bright, contrast: page.contrast }, q().out);
-    bmp.close && bmp.close();
-    await CSDB.putBlob(page.id + ':p', r.blob);
-    await CSDB.putBlob(page.id + ':t', r.thumb);
-    page.pw = r.w; page.ph = r.h;
-    return true;
+    const sync = () => docFor(doc.id).then(d => {
+      const fp = d && d.pages.find(p => p.id === page.id);
+      if (fp && fp !== page) { page.pw = fp.pw; page.ph = fp.ph; page.v = fp.v; if (fp.pending) page.pending = true; else delete page.pending; }
+      return { d, fp };
+    });
+    if (page.pending && !Jobs.has(page.id)) Jobs.add(doc.id, page.id);
+    if (Jobs.has(page.id)) { await Jobs.wait([page.id]); await sync(); }
+    if (!page.pending && await CSDB.hasBlob(page.id + ':p')) return true;
+    // scan missing (e.g. arrived by sync without it) or a failed render: queue it now
+    const { d, fp } = await sync();
+    if (!fp || !(await CSDB.hasBlob(page.id + ':o'))) return false;
+    if (!fp.pending) { fp.pending = true; await CSDB.putDoc(d); }
+    Jobs.add(doc.id, page.id);
+    await Jobs.wait([page.id]);
+    await sync();
+    return !page.pending && await CSDB.hasBlob(page.id + ':p');
   }
 
   // ================================================================ HOME
@@ -432,42 +564,31 @@
     }
   }
 
-  /** Process captures with their detected borders and the default filter, then open the doc. */
+  /** Add captures with their detected borders and the default filter, then open the doc.
+   *  Pages appear at once; full-quality scans are finished in the background. */
   async function saveCaptures(caps) {
-    busy(`Processing ${caps.length} page${caps.length > 1 ? 's' : ''}…`, 0);
+    busy(`Adding ${caps.length} page${caps.length > 1 ? 's' : ''}…`, 0);
     let doc = null;
     try {
-      doc = flow.target ? await CSDB.getDoc(flow.target) : null;
+      doc = flow.target ? await docFor(flow.target) : null;
       if (!doc || doc.deleted) doc = { id: uid(), name: newDocName(), created: Date.now(), modified: Date.now(), pages: [] };
+      const added = [];
       for (let i = 0; i < caps.length; i++) {
-        busyUpdate(`Processing page ${i + 1} of ${caps.length}…`, i / caps.length);
-        await nextFrame();
-        doc.pages.push(await buildPage(caps[i]));
+        const thumb = await quickThumb(caps[i]);
+        const page = await stagePage(caps[i], null, thumb);
+        doc.pages.push(page);
+        added.push(page.id);
         caps[i].bmp.close && caps[i].bmp.close();
         busyUpdate(null, (i + 1) / caps.length);
       }
       await touchDoc(doc);
+      added.forEach(id => Jobs.add(doc.id, id));
     } catch (e) {
       console.error(e);
-      toast('Processing failed: ' + (e.message || e));
+      toast('Could not add pages: ' + (e.message || e));
     } finally { busyEnd(); }
     flow.captures = [];
     if (doc) openDoc(doc.id, true);
-  }
-
-  async function buildPage(item, old) {
-    const r = await renderScan(item, q().out);
-    const page = {
-      id: old ? old.id : uid(), v: old ? (old.v || 1) + 1 : 1,
-      quad: item.quad.map(p => [Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10]),
-      ow: item.ow, oh: item.oh, rot: item.rot || 0, filter: item.filter, bright: item.bright || 0, contrast: item.contrast || 0,
-      pw: r.w, ph: r.h, ocr: null
-    };
-    if (!old || item.rotatedOriginal) await CSDB.putBlob(page.id + ':o', item.origBlob);
-    await CSDB.putBlob(page.id + ':p', r.blob);
-    await CSDB.putBlob(page.id + ':t', r.thumb);
-    dropUrls(page.id);
-    return page;
   }
 
   // ---------------------------------------------------------------- camera
@@ -808,109 +929,160 @@
   function openCrop(item, opts) { Crop.open(item, opts); }
 
   // ---------------------------------------------------------------- edit (filters)
+  // The straightened preview is made once (in the 'ui' worker); each filter is then computed
+  // once and cached, so switching filters is instant. Rotation and brightness/contrast are
+  // shown live with CSS and applied for real when the page is saved.
   const Edit = {
-    item: null, opts: null, base: null, mini: null, seq: 0, url: null,
+    item: null, opts: null, key: 0, size: null, cache: new Map(), inflight: new Map(), want: null,
     async open(item, opts) {
       this.item = item;
       this.opts = opts;
+      const key = ++this.key;
+      this.cache.clear();
+      this.inflight.clear();
+      this.size = null;
+      this.want = item.filter;
       $('#editCount').textContent = opts.label || '';
       $('#applyAllRow').classList.toggle('hidden', !(opts.mode === 'page' && opts.pageCount > 1));
       $('#applyAll').checked = false;
       $('#adjBright').value = item.bright || 0;
       $('#adjContrast').value = item.contrast || 0;
       $('#adjustPanel').classList.add('hidden');
-      $('#editImg').removeAttribute('src');
-      $('#filterRow').innerHTML = '';
+      $('#editCanvas').classList.add('hidden');
+      $('#filterRow').innerHTML = Object.keys(FILTER_NAMES).map(f => `<button class="fchip ${f === item.filter ? 'active' : ''}" data-f="${f}"><canvas width="1" height="1"></canvas><span>${FILTER_NAMES[f]}</span></button>`).join('');
       go('edit');
       $('#editSpin').classList.remove('hidden');
-      await nextFrame();
-      // warped preview (unfiltered) at screen resolution
-      const it = item;
-      const sz = E.outputSize(it.quad, it.ow, it.oh, 1400);
-      const k = Math.min(1, Math.max(sz.w, sz.h) * 1.1 / Math.max(1, quadSpan(it.quad)));
-      const src = imageData(it.bmp, Math.round(it.ow * k), Math.round(it.oh * k));
-      const qk = inset(it.quad.map(p => [p[0] * k, p[1] * k]), 0.004);
-      this.base = E.warp(src, qk, sz.w, sz.h);
-      const ms = E.outputSize(it.quad, it.ow, it.oh, 200);
-      this.mini = E.warp(src, qk, ms.w, ms.h);
-      await this.renderChips();
-      await this.renderPreview();
-    },
-    async renderChips() {
-      const row = $('#filterRow');
-      row.innerHTML = Object.keys(FILTER_NAMES).map(f => `<button class="fchip ${f === this.item.filter ? 'active' : ''}" data-f="${f}"><div class="ph"></div><span>${FILTER_NAMES[f]}</span></button>`).join('');
-      for (const f of Object.keys(FILTER_NAMES)) {
-        const m = { w: this.mini.w, h: this.mini.h, d: new Uint8ClampedArray(this.mini.d) };
-        E.filter(m, f);
-        const c = toCanvas(m, this.item.rot);
-        const img = new Image();
-        img.src = c.toDataURL('image/jpeg', 0.8);
-        const ph = row.querySelector(`[data-f="${f}"] .ph`);
-        if (ph) ph.replaceWith(img);
-        await nextFrame();
+      const st = $('.edit-stage'), dpr = window.devicePixelRatio || 1;
+      const max = Math.max(900, Math.min(1400, Math.round(Math.max(st.clientWidth, st.clientHeight) * dpr)));
+      try {
+        const r = await Proc.call('ui', { op: 'prepare', key, src: item.bmp, ow: item.ow, oh: item.oh, quad: item.quad, max, mini: 200 });
+        if (key !== this.key) return;
+        this.size = { w: r.w, h: r.h };
+        await this.request(this.want);
+        this.chips(key);
+        // compute the other filters in the background so taps are instant
+        for (const f of Object.keys(FILTER_NAMES)) { if (key !== this.key) return; await this.request(f); }
+      } catch (e) {
+        if (key !== this.key) return;
+        console.error(e);
+        $('#editSpin').classList.add('hidden');
+        toast('Preview failed: ' + (e.message || e), 4000);
       }
     },
-    async renderPreview() {
-      const my = ++this.seq;
-      $('#editSpin').classList.remove('hidden');
-      await nextFrame();
-      if (my !== this.seq) return;
-      const it = this.item;
-      const m = { w: this.base.w, h: this.base.h, d: new Uint8ClampedArray(this.base.d) };
-      E.filter(m, it.filter, { bright: (it.bright || 0) / 100, contrast: 1 + (it.contrast || 0) / 100 });
-      const c = toCanvas(m, it.rot);
-      const b = await canvasBlob(c, 'image/jpeg', 0.85);
-      if (my !== this.seq) return;
-      if (this.url) URL.revokeObjectURL(this.url);
-      this.url = URL.createObjectURL(b);
-      $('#editImg').src = this.url;
+    async request(f) {
+      const key = this.key;
+      if (!this.cache.has(f)) {
+        let p = this.inflight.get(f);
+        if (!p) {
+          p = Proc.call('ui', { op: 'preview', key, filter: f }).then(r => {
+            if (r.key === this.key) this.cache.set(f, new ImageData(new Uint8ClampedArray(r.buf), r.w, r.h));
+          }).finally(() => { if (key === this.key) this.inflight.delete(f); });
+          this.inflight.set(f, p);
+        }
+        await p;
+      }
+      if (key === this.key && this.want === f) this.show();
+    },
+    async chips(key) {
+      try {
+        const r = await Proc.call('ui', { op: 'chips', key, filters: Object.keys(FILTER_NAMES) });
+        if (key !== this.key) return;
+        for (const c of r.chips) {
+          const el = document.querySelector(`#filterRow [data-f="${c.f}"] canvas`);
+          if (!el) continue;
+          el.width = c.w; el.height = c.h;
+          el.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(c.buf), c.w, c.h), 0, 0);
+        }
+      } catch (e) { console.warn('chips', e); }
+    },
+    show() {
+      const img = this.cache.get(this.want);
+      if (!img) return;
+      const cv = $('#editCanvas');
+      if (cv.width !== img.width || cv.height !== img.height) { cv.width = img.width; cv.height = img.height; }
+      cv.getContext('2d').putImageData(img, 0, 0);
+      cv.classList.remove('hidden');
+      this.layout();
       $('#editSpin').classList.add('hidden');
+      window.__previewShown = (window.__previewShown || 0) + 1;
+    },
+    layout() {
+      if (!this.size || screen !== 'edit') return;
+      const cv = $('#editCanvas'), st = $('.edit-stage');
+      const SW = st.clientWidth, SH = st.clientHeight, pad = 12;
+      const rot = this.item.rot || 0;
+      const bw = rot % 180 ? this.size.h : this.size.w, bh = rot % 180 ? this.size.w : this.size.h;
+      const k = Math.min((SW - pad * 2) / bw, (SH - pad * 2) / bh);
+      const w = this.size.w * k, h = this.size.h * k;
+      cv.style.width = w + 'px';
+      cv.style.height = h + 'px';
+      cv.style.left = (SW - w) / 2 + 'px';
+      cv.style.top = (SH - h) / 2 + 'px';
+      cv.style.transform = rot ? `rotate(${rot}deg)` : '';
+      cv.style.filter = cssAdjust(this.item) + ' drop-shadow(0 6px 18px rgba(0,0,0,.6))';
     },
     setFilter(f) {
       this.item.filter = f;
+      this.want = f;
       $$('.fchip').forEach(b => b.classList.toggle('active', b.dataset.f === f));
-      this.renderPreview();
+      if (this.cache.has(f)) this.show();
+      else { $('#editSpin').classList.remove('hidden'); this.request(f).catch(e => toast(e.message || String(e))); }
     },
     rotate(d) {
       this.item.rot = ((this.item.rot || 0) + d + 360) % 360;
-      this.renderPreview();
-      // chips follow the rotation
-      this.renderChips();
+      this.layout();
     }
   };
+
+  /** Thumbnail straight from what's on screen (rotation and adjustments included). */
+  function previewThumb(item) {
+    const src = $('#editCanvas');
+    const rot = item.rot || 0;
+    const k = 360 / (rot % 180 ? src.height : src.width);
+    const w = Math.max(1, Math.round(src.width * k)), h = Math.max(1, Math.round(src.height * k));
+    const c = canvas(rot % 180 ? h : w, rot % 180 ? w : h);
+    const x = c.getContext('2d');
+    x.imageSmoothingQuality = 'high';
+    x.filter = cssAdjust(item);
+    x.translate(c.width / 2, c.height / 2);
+    x.rotate(rot * Math.PI / 180);
+    x.drawImage(src, -w / 2, -h / 2, w, h);
+    return canvasBlob(c, 'image/jpeg', 0.8);
+  }
 
   async function finishEdit() {
     const it = Edit.item, opts = Edit.opts;
     busy('Saving page…');
     try {
+      const thumb = Edit.cache.has(it.filter) ? await previewThumb(it) : await quickThumb(it);
       if (opts.mode === 'page') {
-        const doc = await CSDB.getDoc(opts.docId);
+        const doc = await docFor(opts.docId);
         const idx = doc.pages.findIndex(p => p.id === opts.pageId);
         if (idx < 0) throw new Error('Page not found');
-        doc.pages[idx] = await buildPage(it, doc.pages[idx]);
+        doc.pages[idx] = await stagePage(it, doc.pages[idx], thumb);
+        const ids = [doc.pages[idx].id];
         if ($('#applyAll').checked) {
           for (let i = 0; i < doc.pages.length; i++) {
-            if (i === idx || doc.pages[i].filter === it.filter) continue;
-            busyUpdate(`Applying to page ${i + 1} of ${doc.pages.length}…`, i / doc.pages.length);
             const p = doc.pages[i];
-            const orig = await CSDB.getBlob(p.id + ':o');
-            if (!orig) continue;
-            const bmp = await decode(orig);
-            doc.pages[i] = await buildPage({ bmp, ow: bmp.width, oh: bmp.height, quad: p.quad, rot: p.rot, filter: it.filter, bright: p.bright, contrast: p.contrast }, p);
-            bmp.close && bmp.close();
+            if (i === idx || p.filter === it.filter) continue;
+            doc.pages[i] = Object.assign({}, p, { filter: it.filter, v: (p.v || 1) + 1, ocr: null, pending: true });
+            ids.push(p.id);
           }
           S.filter = it.filter;
           saveSettings();
         }
         await touchDoc(doc);
+        ids.forEach(id => Jobs.add(doc.id, id));
         busyEnd();
         Viewer.reload(doc, idx);
         go('page');
       } else {
-        let doc = flow.target ? await CSDB.getDoc(flow.target) : null;
+        let doc = flow.target ? await docFor(flow.target) : null;
         if (!doc || doc.deleted) doc = { id: uid(), name: newDocName(), created: Date.now(), modified: Date.now(), pages: [] };
-        doc.pages.push(await buildPage(it));
+        const page = await stagePage(it, null, thumb);
+        doc.pages.push(page);
         await touchDoc(doc);
+        Jobs.add(doc.id, page.id);
         if (it.filter !== S.filter) { S.filter = it.filter; saveSettings(); }
         flow.captures = [];
         busyEnd();
@@ -937,7 +1109,7 @@
     $('#docTitle span').textContent = d.name;
     $('#docMeta').textContent = `${d.pages.length} page${d.pages.length === 1 ? '' : 's'} · ${fmtDate(d.modified)}`;
     const g = $('#pageGrid');
-    g.innerHTML = d.pages.map((p, i) => `<div class="pg" data-id="${p.id}"><img alt="" data-k="${p.id}:t#${p.v}"><span class="num">${i + 1}</span></div>`).join('') +
+    g.innerHTML = d.pages.map((p, i) => `<div class="pg${p.pending ? ' pending' : ''}" data-id="${p.id}"><img alt="" data-k="${p.id}:t#${p.v}"><span class="num">${i + 1}</span></div>`).join('') +
       `<button class="pg add" id="pgAdd" aria-label="Add page">${icon('plus')}</button>`;
     for (const im of g.querySelectorAll('img[data-k]')) blobUrl(im.dataset.k).then(u => { if (u) im.src = u; });
     $('#pgAdd').onclick = () => startCapture(curDoc.id, 'doc');
@@ -1025,11 +1197,16 @@
       const p = curDoc.pages[this.idx];
       $('#pageTitle').textContent = `Page ${this.idx + 1} of ${curDoc.pages.length}`;
       this.reset();
+      const my = this.seq = (this.seq || 0) + 1;
+      const setSrc = b => {
+        if (my !== this.seq) return;
+        if (this.url) URL.revokeObjectURL(this.url);
+        this.url = b ? URL.createObjectURL(b) : '';
+        $('#pageImg').src = this.url;
+      };
+      if (p.pending || Jobs.has(p.id)) setSrc(await CSDB.getBlob(p.id + ':t'));
       await ensureProcessed(curDoc, p);
-      const b = await CSDB.getBlob(p.id + ':p');
-      if (this.url) URL.revokeObjectURL(this.url);
-      this.url = b ? URL.createObjectURL(b) : '';
-      $('#pageImg').src = this.url;
+      setSrc(await CSDB.getBlob(p.id + ':p'));
     },
     reload(doc, idx) { curDoc = doc; this.show(idx); },
     reset() { this.s = 1; this.tx = 0; this.ty = 0; this.apply(); },
@@ -1119,14 +1296,17 @@
   }
   async function rotatePage() {
     const p = curDoc.pages[Viewer.idx];
-    busy('Rotating…');
     try {
-      const it = await pageItem(p);
-      it.rot = ((p.rot || 0) + 90) % 360;
-      curDoc.pages[Viewer.idx] = await buildPage(it, p);
-      it.bmp.close && it.bmp.close();
+      // turn the current thumbnail for an instant preview; the full scan follows
+      let thumb = null;
+      const tb = await CSDB.getBlob(p.id + ':t');
+      if (tb) { const bm = await decode(tb); thumb = await canvasBlob(drawRotated(bm, 90, 400), 'image/jpeg', 0.8); bm.close && bm.close(); }
+      const np = Object.assign({}, p, { rot: ((p.rot || 0) + 90) % 360, v: (p.v || 1) + 1, ocr: null, pending: true, pw: p.ph, ph: p.pw });
+      if (thumb) { await CSDB.putBlob(p.id + ':t', thumb); dropUrls(p.id); }
+      curDoc.pages[Viewer.idx] = np;
       await touchDoc(curDoc);
-    } catch (e) { toast(e.message || String(e)); } finally { busyEnd(); }
+      Jobs.add(curDoc.id, np.id);
+    } catch (e) { toast(e.message || String(e)); }
     Viewer.show(Viewer.idx);
   }
   async function deletePage() {
@@ -1329,20 +1509,16 @@
         el.querySelectorAll('[data-f]').forEach(b => b.onclick = async () => {
           api.close();
           const f = b.dataset.f;
-          busy('Applying filter…', 0);
-          try {
-            for (let i = 0; i < doc.pages.length; i++) {
-              const p = doc.pages[i];
-              busyUpdate(`Page ${i + 1} of ${doc.pages.length}…`, i / doc.pages.length);
-              const it = await pageItem(p);
-              it.filter = f;
-              doc.pages[i] = await buildPage(it, p);
-              it.bmp.close && it.bmp.close();
-            }
-            await touchDoc(doc);
-            S.filter = f;
-            saveSettings();
-          } catch (e) { toast(e.message || String(e)); } finally { busyEnd(); }
+          const ids = [];
+          doc.pages = doc.pages.map(p => {
+            if (p.filter === f) return p;
+            ids.push(p.id);
+            return Object.assign({}, p, { filter: f, v: (p.v || 1) + 1, ocr: null, pending: true });
+          });
+          await touchDoc(doc);
+          ids.forEach(id => Jobs.add(doc.id, id));
+          S.filter = f;
+          saveSettings();
           renderDoc();
         });
       });
@@ -1532,7 +1708,7 @@
     $('#cropStage').addEventListener('pointermove', e => Crop.move(e));
     $('#cropStage').addEventListener('pointerup', () => Crop.up());
     $('#cropStage').addEventListener('pointercancel', () => Crop.up());
-    window.addEventListener('resize', () => { if (screen === 'crop') Crop.layout(); });
+    window.addEventListener('resize', () => { if (screen === 'crop') Crop.layout(); if (screen === 'edit') Edit.layout(); });
 
     // crop
     const cropBack = () => {
@@ -1568,10 +1744,11 @@
       if (Crop.opts.mode === 'recrop') {
         busy('Saving page…');
         try {
-          const doc = await CSDB.getDoc(Crop.opts.docId);
+          const doc = await docFor(Crop.opts.docId);
           const idx = doc.pages.findIndex(p => p.id === Crop.opts.pageId);
-          doc.pages[idx] = await buildPage(it, doc.pages[idx]);
+          doc.pages[idx] = await stagePage(it, doc.pages[idx], await quickThumb(it));
           await touchDoc(doc);
+          Jobs.add(doc.id, doc.pages[idx].id);
           busyEnd();
           Viewer.reload(doc, idx);
           go('page');
@@ -1596,12 +1773,10 @@
     $('#editRotL').onclick = () => Edit.rotate(-90);
     $('#editRotR').onclick = () => Edit.rotate(90);
     $('#editAdjust').onclick = () => $('#adjustPanel').classList.toggle('hidden');
-    let adjT = 0;
     const adj = () => {
       Edit.item.bright = +$('#adjBright').value;
       Edit.item.contrast = +$('#adjContrast').value;
-      clearTimeout(adjT);
-      adjT = setTimeout(() => Edit.renderPreview(), 90);
+      Edit.layout();
     };
     $('#adjBright').oninput = adj;
     $('#adjContrast').oninput = adj;
@@ -1688,7 +1863,9 @@
     syncIcon(account ? 'idle' : 'off');
     bind();
     themeBars();
+    Proc.warm();
     await renderHome();
+    for (const d of await liveDocs()) for (const p of d.pages) if (p.pending) Jobs.add(d.id, p.id);
     Native.ready();
     if (account) scheduleSync(800);
   }

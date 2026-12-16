@@ -146,15 +146,13 @@ input, select, textarea { font: inherit; color: inherit; }
 /* edit */
 /* image is pinned inside the stage so a large preview can never push or cover the toolbar */
 .edit-stage { flex: 1 1 0; min-height: 0; position: relative; overflow: hidden; }
-.edit-stage img { position: absolute; left: 12px; top: 12px; width: calc(100% - 24px); height: calc(100% - 24px); object-fit: contain;
-  filter: drop-shadow(0 6px 18px rgba(0,0,0,.6)); }
-.edit-stage img:not([src]) { visibility: hidden; }
+.edit-stage #editCanvas { position: absolute; transition: transform .2s; }
 .filter-row { flex: none; display: flex; gap: 10px; overflow-x: auto; padding: 10px 12px 6px; scrollbar-width: none; }
 .filter-row::-webkit-scrollbar { display: none; }
 .fchip { flex: none; width: 74px; text-align: center; font-size: 12px; opacity: .8; }
-.fchip img, .fchip .ph { width: 74px; height: 96px; object-fit: cover; border-radius: 8px; border: 2.5px solid transparent; display: block; background: #222; }
+.fchip canvas { width: 74px; height: 96px; object-fit: cover; border-radius: 8px; border: 2.5px solid transparent; display: block; background: #222; }
 .fchip.active { opacity: 1; font-weight: 600; color: var(--accent); }
-.fchip.active img, .fchip.active .ph { border-color: var(--accent); }
+.fchip.active canvas { border-color: var(--accent); }
 .fchip span { display: block; margin-top: 4px; white-space: nowrap; }
 .adjust { flex: none; padding: 4px 18px; display: grid; gap: 4px; font-size: 13px; }
 .adjust label { display: grid; grid-template-columns: 84px 1fr; align-items: center; }
@@ -171,6 +169,8 @@ input[type=range] { accent-color: var(--accent); width: 100%; }
 .pg .num { position: absolute; left: 50%; bottom: -9px; transform: translateX(-50%); background: var(--accent); color: #fff; font-size: 12px; font-weight: 600; min-width: 24px; height: 22px; border-radius: 11px; display: grid; place-items: center; padding: 0 6px; }
 .pg.lifted { z-index: 5; box-shadow: 0 10px 30px rgba(0,0,0,.3); transform: scale(1.05); transition: none; }
 .pg.ghost { opacity: .25; }
+.pg.pending::after { content: ""; position: absolute; left: 50%; top: 45%; width: 26px; height: 26px; margin: -13px 0 0 -13px; border-radius: 50%;
+  border: 3px solid rgba(255,255,255,.75); border-top-color: var(--accent); box-shadow: 0 0 0 4px rgba(0,0,0,.12); animation: spin .8s linear infinite; }
 .pg.add { display: grid; place-items: center; color: var(--muted); box-shadow: inset 0 0 0 2px var(--line); background: transparent; aspect-ratio: 3/4.2; }
 .pg.add .ic { width: 36px; height: 36px; }
 

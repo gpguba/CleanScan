@@ -172,12 +172,14 @@
       const localMap = new Map(locals.map(d => [d.id, d]));
       const ids = new Set([...localMap.keys(), ...remoteDocs.keys()]);
       const finalDocs = new Map();
+      const skip = new Set(); // documents with pages still being rendered: upload them next time
       let changed = false;
       for (const id of ids) {
         const L = localMap.get(id), Rf = remoteDocs.get(id);
         const Rm = Rf ? +((Rf.appProperties && Rf.appProperties.m) || 0) : -1;
         const Lm = L ? (L.modified || 0) : -1;
         if (L && (!Rf || Lm > Rm)) {
+          if (!L.deleted && L.pages.some(p => p.pending)) { skip.add(id); continue; }
           if (!L.deleted || Rf) { await this.uploadDoc(L, Rf, byName); stats.up++; }
           finalDocs.set(id, L);
         } else if (Rf && (!L || Rm > Lm)) {
@@ -189,7 +191,7 @@
           finalDocs.set(id, L);
         }
       }
-      stats.removed = await this.gc(files, finalDocs);
+      stats.removed = await this.gc(files, finalDocs, skip);
       this.stats = stats;
       if (changed) this.hooks.onLocalChange();
     },
@@ -253,7 +255,7 @@
     // Remove images no document refers to any more. Images of documents we don't
     // know yet, or written in the last half hour, are left alone: another device
     // may be in the middle of uploading them.
-    async gc(files, finalDocs) {
+    async gc(files, finalDocs, skip) {
       const keep = new Set();
       for (const [id, d] of finalDocs) {
         if (!d || d.deleted) continue;
@@ -265,7 +267,7 @@
         if (!f.name.startsWith('i_') || keep.has(f.name)) continue;
         const m = /^i_([a-z0-9]+)_/.exec(f.name);
         const d = m && finalDocs.get(m[1]);
-        if (!d) continue;
+        if (!d || (skip && skip.has(m[1]))) continue;
         if (!d.deleted && new Date(f.modifiedTime).getTime() > cutoff) continue;
         await Drive.remove(f.id);
         n++;
